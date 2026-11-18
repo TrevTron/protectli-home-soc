@@ -1,5 +1,9 @@
 # Claim and evidence ledger
 
+## November 18, 2026 | Second opinions on saved flow reports
+
+On Muhstik, sending a flag to review only when the second model explicitly called the flow benign reduced false alarms from 57 to 52 and preserved the same 64 attack flow IDs. I selected the rule after inspecting that recording. On the fresh Mirai recording, I fixed the rule before inference. Both models flagged all 80 benign flows and the same 79 attack flows. Each recording contributed 80 benign and 80 attack flows. [Verify the two recordings and inspect the rows](FLOW_SECOND_OPINIONS.md).
+
 Current October 7 checks: activated rolling retention, complete [240-request export verification](OCTOBER7_EVIDENCE_VERIFICATION.md), screenshot privacy review, sign-in recovery and [observed operation](OPERATING_REVIEW_2026-10-07.md). The fixed 48-hour release clause is dropped. The tables and 200 MiB/repeated-archive statements below are explicitly historical October 5/6 checkpoints; [DRAFT_STATUS](../DRAFT_STATUS.md) and [current retention](RETENTION_ARCHIVAL_AND_OBSERVATION.md) control present operating instructions.
 
 Verified local build October5,2026. Private source IDs identify retained receipts; public files contain separately sanitized derivatives. Protectli provided the V1610 for this project. The testing and opinions are my own.

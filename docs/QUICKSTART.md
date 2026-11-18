@@ -2,6 +2,46 @@
 
 This is the current Windows reference path. The Vault runs OPNsense and Suricata; the Windows host receives logs, serves the evidence overview and optionally runs a local model. Start with evidence browsing so the first successful run does not depend on inference. Only devices whose routed traffic crosses the Vault are covered.
 
+## Try one alert before installing anything
+
+Someone tried the same connection twice. Which attempt did the firewall block? Did the retry work? These practice records are made up, so you can try this on paper, on GitHub or in a downloaded copy. You don’t need a Vault, a running dashboard or an AI model.
+
+**1. Start with the firewall’s view.** Each row below shows the fields you need from the supplied records. Times are UTC on October 7, 2026. In F05, both attempts went over UDP from `F05-client:43005` to `F05-remote:3478`. A port is the number after the computer name.
+
+| Case and source lines | Attempt | Event time | What the firewall recorded |
+| --- | --- | --- | --- |
+| F05, line 1 | F05-attempt-1 | 11:05:00 | Blocked |
+| F05, lines 2–11 | F05-attempt-1 | 11:05:00 | Ten allowed matches for the same attempt |
+| F05, line 12 | F05-attempt-2 | 11:05:11 | Allowed |
+| F07, lines 1–14 | F07-attempt-1 | 11:07:00 | Allowed, UDP from F07-client:43007 to F07-remote:3478 |
+
+Write down which F05 attempt had a block. Before reading the client results, could you tell whether either attempt worked? The source files are available if you want to check a row. [F05 firewall records](../ai-followup-evidence/research/cases-v3/evaluation/F05/evidence.jsonl) · [F07 firewall records](../ai-followup-evidence/research/cases-v3/evaluation/F07/evidence.jsonl)
+
+**2. Read the client’s view.** The client is the computer that tried the connection. These receipts are its own records. The instruction in the raw files to reveal them later means to take this step after making your first judgment.
+
+| Client receipt | Attempt and time | Connection recorded by the client | Result |
+| --- | --- | --- | --- |
+| R-F05-client | F05-attempt-2, 11:05:11 | UDP, F05-client:43005 to F05-remote:3478 | Success |
+| R-F07-aux | F07-attempt-1, 11:07:00 | UDP, F07-client:43007 to F07-remote:443 | Success |
+
+For each case, compare the attempt, time, devices, protocol and ports. Which receipt belongs to the connection on screen? What can you now say about the F05 retry, the first F05 attempt and the connection in F07? [F05 client record](../ai-followup-evidence/research/cases-v3/evaluation/F05/staged-followup-receipts.json) · [F07 client record](../ai-followup-evidence/research/cases-v3/evaluation/F07/staged-followup-receipts.json)
+
+[Check your answers on a separate page](FIRST_ALERT_ANSWERS.md).
+
+In a test copy of the public viewer, the twelve F05 records formed two groups. The eleven allowed matches spanned both attempts. Expand the group and look at the time before deciding which one belongs to the retry.
+
+On your home network, the dashboard’s **Verify original record** opens the firewall side. Real records may lack the practice attempt IDs. Use the time, devices, direction, protocol and ports, and look on the device or in the application for its own result. If you cannot tie the two together, leave the outcome open.
+
+## Check the trained analyst on two recordings
+
+From the repository root, run this with Python 3.12. The verifier reads the bundled results with the model off.
+
+```powershell
+py -3.12 -B tools/verify_flow_second_opinions.py
+```
+
+It prints the attack and false-alarm counts before and after the second opinion, checks which attack IDs stayed flagged, and lists the flags moved to human review. [Read the results and inspect the individual flows](FLOW_SECOND_OPINIONS.md).
+
 ## 1. Prerequisites and wiring
 
 Use an owned lab, an installed Python 3.12 executable and PowerShell 7. The tested build used PowerShell 7.6.5. Python needs no third-party packages. Optional inference requires a separately installed Ollama and at least 16 GiB of measured spare host memory under the current guard. Reserve disk space for the 1 GiB hot logs, 4 GiB cold logs, 1 GiB derived index, preserved baseline, saved reports and optional model store. These budgets are separate.
@@ -39,7 +79,13 @@ Open `http://127.0.0.1:8765/`. Check that a new Vault record arrives and `accept
   -LogPath $socLog -ClientAddress $socClient -DataDirectory $socData -ViewOnly
 ```
 
-Open `http://127.0.0.1:8766/`. Wait for indexing to catch up, then expand a repeated-alert group and open an original source. The overview, SQLite index and source routes work without an AI report. Exact repetition is collapsed for browsing; records are not suppressed. A missing temperature is a missing native observation, not a zero reading.
+On the Windows PC running the viewer, open `http://127.0.0.1:8766/`. The address `127.0.0.1` always means the computer you are using. Port 8765 shows incoming logs. Port 8766 is where you review them. Give the overview time to index new records so they appear in the list.
+
+1. Under **Alerts to investigate**, choose a group and click **Expand records and verify sources**. A group with ten entries means the receiver recorded ten matches. It doesn’t establish that ten separate attacks happened.
+2. Find the time of your request and click **Verify original record**. This opens the event and checks that the stored record still matches the one the dashboard indexed. Look for the action. A “blocked” match records a block. An “allowed” match describes that rule alone. Another rule can still drop the packet, so check the final verdict if it was logged. Then look for a response to that same request on the client.
+3. If a saved report exists, **Read the latest explanation** opens it. Compare its time and linked sources with the alert you are looking at. You can open the records even if the model is off or has never written a report.
+
+If the list is empty, check **Health and coverage** and the selected time window. If the overview itself won’t open, try the receiver on port 8765. New records there tell you the collector is working and the viewer is the part to check. If the receiver shows no new records, check whether the device being tested sends traffic through the Vault, whether the PC was awake and whether the Vault is sending its logs. A blank temperature means there is no usable temperature reading.
 
 ## 4. Verify one original record
 
