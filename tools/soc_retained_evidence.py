@@ -164,6 +164,24 @@ class RetainedWriter:
         self.last_maintenance = 0
         self.cleanup()
         self.maintain()
+        self.restart_separator_offset = None
+        if self.active_size:
+            with self.active.open('rb') as source:
+                source.seek(-1, os.SEEK_END)
+                incomplete = source.read(1) != b'\n'
+            if incomplete:
+                # Preserve every original byte and offset. The next Vault record
+                # must start on its own line even if a reboot tore the last write.
+                self.maintain(1)
+                if self.total + 1 > self.value['max_bytes']:
+                    raise ValueError('No retention space for interrupted-line delimiter')
+                with self.active.open('ab') as stream:
+                    stream.write(b'\n')
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                self.restart_separator_offset = self.logical_end
+                self.active_size += 1
+                self.logical_end += 1
 
     @property
     def total(self):
@@ -309,7 +327,7 @@ class RetainedWriter:
         return True
 
     def status(self):
-        return {'mode':'rolling-v2','hot_bytes':self.total,
+        return {'mode':'rolling-v2','restart_separator_offset':self.restart_separator_offset,'hot_bytes':self.total,
                 'cold_bytes':sum(e.get('archive_bytes',0) for e in self.value['closed']),
                 'cold_max_bytes':self.value['cold_max_bytes'],'logical_end':self.logical_end,
                 'first_retained_offset':self.value['base_offset'],'retention_days':self.value['retain_seconds']/86400,

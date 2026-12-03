@@ -31,7 +31,10 @@ DISPLAY_SCRIPT_HASH = base64.b64encode(hashlib.sha256(DISPLAY_SCRIPT.encode()).d
 CONTENT_SECURITY_POLICY = "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-"+DISPLAY_SCRIPT_HASH+"'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 MAX_LINE = 65536
 MAX_MODEL_RESPONSE = 200_000
-OBSERVED_FIELDS = ('count', 'sid', 'action', 'severity', 'protocol', 'prior_count', 'change')
+OBSERVED_FIELDS = ('count', 'sid', 'action', 'severity', 'protocol', 'prior_count', 'change',
+                   'rev', 'destination_port', 'distinct_source_ports')
+MAX_EVIDENCE_REFS = 3
+REPORT_LIMITS = {'observed': 12, 'inferred': 6, 'unknown': 4, 'next_steps': 6}
 STUN_SIDS = {2016149, 2016150, 2033078}
 KNOWN_RULES = {
     2100498: 'UID response text signature. A fixture can trigger this; intent is not established.',
@@ -55,6 +58,10 @@ UNKNOWN_TOPICS = {
     'payload': 'Payload content and encrypted application content are not supplied to this analyst.',
     'complete_visibility': 'UDP receipt and a bounded snapshot cannot prove complete traffic or log capture.',
 }
+UNKNOWN_ORDERS = (('intent', 'complete_visibility'),
+                  ('intent', 'complete_visibility', 'process_identity'),
+                  ('intent', 'complete_visibility', 'payload'),
+                  ('intent', 'complete_visibility', 'process_identity', 'payload'))
 NEXT_STEPS = {
     'inspect_event': 'Inspect the cited original event and exact connection.',
     'check_client_process': 'Compare the event time with applications on the owned client.',
@@ -181,12 +188,19 @@ def build_brief(path, client, salt, *, now=None, minutes=15, max_bytes=16*1024*1
             alert = eve['alert']
             sid, severity = alert['signature_id'], alert.get('severity')
             action, protocol = alert['action'], eve.get('proto')
+            rev = alert.get('rev')
+            source_port, destination_port = eve.get('src_port'), eve.get('dest_port')
             if type(sid) is not int or not 1 <= sid <= 2**32-1:
                 raise ValueError('Invalid SID')
             if severity is not None and (type(severity) is not int or severity not in (1, 2, 3)):
                 raise ValueError('Invalid severity')
             if action not in ('allowed', 'blocked') or protocol not in ('TCP', 'UDP', 'ICMP', 'ICMPv6'):
                 raise ValueError('Unknown action/protocol')
+            if rev is not None and (type(rev) is not int or not 0 <= rev <= 2**32-1):
+                raise ValueError('Invalid rule revision')
+            for port in (source_port, destination_port):
+                if port is not None and (type(port) is not int or not 0 <= port <= 65535):
+                    raise ValueError('Invalid port')
             src, dest = str(ipaddress.ip_address(eve['src_ip'])), str(ipaddress.ip_address(eve['dest_ip']))
             if client not in (src, dest):
                 out_of_scope += 1
@@ -195,17 +209,21 @@ def build_brief(path, client, salt, *, now=None, minutes=15, max_bytes=16*1024*1
         except (ValueError, KeyError, TypeError, AttributeError):
             invalid_alerts += 1
             continue
-        key = (sid, action, severity, protocol, *endpoints)
+        # Group repeated service activity while retaining a count of current source ports.
+        key = (sid, rev, action, severity, protocol, *endpoints, destination_port)
         gid = 'G-' + digest(canonical(key).encode())[:12]
         group = groups.setdefault(gid, {'id': gid, 'sid': sid, 'action': action,
                                        'severity': severity, 'protocol': protocol,
                                        'source_alias': endpoints[0], 'destination_alias': endpoints[1],
+                                       'rev': rev, 'destination_port': destination_port, 'source_ports': set(),
                                        'count': 0, 'prior_count': 0, 'evidence_refs': [],
                                        'first_received_utc': None, 'last_received_utc': None})
         if not current:
             group['prior_count'] += 1
             continue
         group['count'] += 1
+        if source_port is not None:
+            group['source_ports'].add(source_port)
         group['first_received_utc'] = receipt.isoformat() if group['first_received_utc'] is None else min(group['first_received_utc'], receipt.isoformat())
         group['last_received_utc'] = receipt.isoformat() if group['last_received_utc'] is None else max(group['last_received_utc'], receipt.isoformat())
         ref = 'E-' + digest(line)[:16]
@@ -219,6 +237,7 @@ def build_brief(path, client, salt, *, now=None, minutes=15, max_bytes=16*1024*1
     comparison_complete = comparison_complete and not malformed and not invalid_alerts and not future_records
     selected = [g for g in groups.values() if g['count']]
     for group in selected:
+        group['distinct_source_ports'] = len(group.pop('source_ports'))
         group['priority_floor'] = 'review_first' if group['action'] == 'blocked' or group['severity'] == 1 else 'review'
         group['change'] = ('comparison_unknown' if not comparison_complete else
                            'new_in_observed_windows' if group['prior_count'] == 0 else
@@ -267,22 +286,19 @@ def schema(brief=None):
                             'field': {'enum': list(OBSERVED_FIELDS)}, 'value': {'type': ['integer', 'string', 'null']}}}
     inference = {'type': 'object', 'additionalProperties': False, 'required': ['type', 'code', 'group_id', 'evidence_refs'],
                  'properties': {'type': {'const': 'inferred'}, 'code': {'enum': list(INFERENCES)},
-                                'group_id': {'type': 'string'}, 'evidence_refs': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1, 'maxItems': 3}}}
+                                'group_id': {'type': 'string'}, 'evidence_refs': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1, 'maxItems': MAX_EVIDENCE_REFS}}}
     unknown = {'type': 'object', 'additionalProperties': False, 'required': ['type', 'topic'],
                'properties': {'type': {'const': 'unknown'}, 'topic': {'enum': list(UNKNOWN_TOPICS)}}}
     step = {'type': 'object', 'additionalProperties': False, 'required': ['group_id', 'action'],
             'properties': {'group_id': {'type': 'string'}, 'action': {'enum': list(NEXT_STEPS)}}}
     result = {'type': 'object', 'additionalProperties': False,
             'required': ['observed', 'inferred', 'unknown', 'next_steps'],
-            'properties': {'observed': {'type': 'array', 'items': claim, 'maxItems': 12},
-                           'inferred': {'type': 'array', 'items': inference, 'maxItems': 6},
-                           'unknown': {'type': 'array', 'items': unknown, 'minItems': 2, 'maxItems': 4,
+            'properties': {'observed': {'type': 'array', 'items': claim, 'maxItems': REPORT_LIMITS['observed']},
+                           'inferred': {'type': 'array', 'items': inference, 'maxItems': REPORT_LIMITS['inferred']},
+                           'unknown': {'type': 'array', 'items': unknown, 'minItems': 2, 'maxItems': REPORT_LIMITS['unknown'],
                                        'enum': [[{'type': 'unknown', 'topic': topic} for topic in topics]
-                                                for topics in (('intent', 'complete_visibility'),
-                                                               ('intent', 'complete_visibility', 'process_identity'),
-                                                               ('intent', 'complete_visibility', 'payload'),
-                                                               ('intent', 'complete_visibility', 'process_identity', 'payload'))]},
-                           'next_steps': {'type': 'array', 'items': step, 'maxItems': 6}}}
+                                                for topics in UNKNOWN_ORDERS]},
+                           'next_steps': {'type': 'array', 'items': step, 'maxItems': REPORT_LIMITS['next_steps']}}}
     if brief is not None:
         groups = brief['groups']
         if not groups:
@@ -298,7 +314,7 @@ def schema(brief=None):
                     'required': ['type', 'code', 'group_id', 'evidence_refs'],
                     'properties': {'type': {'const': 'inferred'}, 'group_id': {'const': group['id']},
                         'code': {'enum': eligible(group)},
-                        'evidence_refs': {'type': 'array', 'minItems': 1, 'maxItems': 3,
+                        'evidence_refs': {'type': 'array', 'minItems': 1, 'maxItems': MAX_EVIDENCE_REFS,
                                           'items': {'enum': sorted(set(group['evidence_refs']))}}}})
             result['properties']['inferred']['items'] = {'oneOf': variants}
             result['properties']['inferred']['minItems'] = 1
@@ -307,7 +323,7 @@ def schema(brief=None):
             # generation grammar never replaces independent validation.
             result['properties']['observed']['items'] = {'enum': [
                 {'type': 'observed', 'group_id': group['id'], 'field': field, 'value': group[field]}
-                for group in groups for field in OBSERVED_FIELDS]}
+                for group in groups for field in OBSERVED_FIELDS if field in group]}
             for item in (claim, step):
                 item['properties']['group_id'] = {'enum': [group['id'] for group in groups]}
     return result
@@ -368,8 +384,7 @@ def validate(report, brief):
         if not isinstance(value, dict) or set(value) != set(expected):
             raise Rejected('Unexpected or missing fields')
     keys(report, ('observed', 'inferred', 'unknown', 'next_steps'))
-    limits = {'observed': 12, 'inferred': 6, 'unknown': 4, 'next_steps': 6}
-    for key, limit in limits.items():
+    for key, limit in REPORT_LIMITS.items():
         if not isinstance(report[key], list) or len(report[key]) > limit:
             raise Rejected('Invalid bounded claim list')
     groups = {g['id']: g for g in brief['groups']}
@@ -377,7 +392,10 @@ def validate(report, brief):
         keys(claim, ('type', 'group_id', 'field', 'value'))
         if claim['type'] != 'observed' or claim['group_id'] not in groups or claim['field'] not in OBSERVED_FIELDS:
             raise Rejected('Unsupported observation')
-        expected = groups[claim['group_id']][claim['field']]
+        group = groups[claim['group_id']]
+        if claim['field'] not in group:
+            raise Rejected('Observed field absent from evidence')
+        expected = group[claim['field']]
         if type(claim['value']) is not type(expected) or claim['value'] != expected:
             raise Rejected('Observed value does not match evidence')
     for claim in report['inferred']:
@@ -388,16 +406,17 @@ def validate(report, brief):
         if claim['code'] not in eligible(group):
             raise Rejected('Inference not supported for this group')
         refs = claim['evidence_refs']
-        if not isinstance(refs, list) or not 1 <= len(refs) <= 3 or any(not isinstance(ref, str) or ref not in group['evidence_refs'] for ref in refs):
+        if (not isinstance(refs, list) or not 1 <= len(refs) <= MAX_EVIDENCE_REFS or
+                any(not isinstance(ref, str) or ref not in group['evidence_refs'] for ref in refs)):
             raise Rejected('Unsupported evidence reference')
-    topics = set()
+    topics = []
     for claim in report['unknown']:
         keys(claim, ('type', 'topic'))
-        if claim['type'] != 'unknown' or claim['topic'] not in UNKNOWN_TOPICS:
+        if claim['type'] != 'unknown':
             raise Rejected('Unsupported unknown field')
-        topics.add(claim['topic'])
-    if not {'intent', 'complete_visibility'} <= topics:
-        raise Rejected('Required unknowns absent')
+        topics.append(claim['topic'])
+    if tuple(topics) not in UNKNOWN_ORDERS:
+        raise Rejected('Invalid unknown topics or order')
     for step in report['next_steps']:
         keys(step, ('group_id', 'action'))
         if step['group_id'] not in groups or step['action'] not in NEXT_STEPS:
@@ -488,7 +507,8 @@ def render(brief, report, status, run_name=None):
     for group in brief['groups']:
         label = KNOWN_RULES.get(group['sid'], 'Rule description not vetted by the analyst; inspect the installed signature.')
         rows.append('<tr>'+''.join('<td>'+esc(value)+'</td>' for value in (
-            group['id'], group['priority_floor'], group['sid'], label, group['action'],
+            group['id'], group['priority_floor'], group['sid'], group.get('rev', 'unknown'),
+            label, group['action'], group['protocol'], group.get('destination_port', 'unknown'),
             group['count'], group['prior_count'], group['change'],
             group['source_alias']+' → '+group['destination_alias']))+
                     '<td>'+', '.join(evidence_link(ref) for ref in group['evidence_refs'])+'</td></tr>')
@@ -516,7 +536,7 @@ def render(brief, report, status, run_name=None):
             '<div class="cards"><p><b>'+esc(sum(g['count'] for g in brief['groups']))+'</b>Alert events in displayed groups</p><p><b>'+esc(sum(g['priority_floor']=='review_first' for g in brief['groups']))+'</b>Groups to review first</p><p><b>'+esc(coverage['omitted_groups'])+'</b>Groups beyond this report limit</p></div>'
             '<p>'+esc(freshness)+'. Comparison '+('available for retained records' if coverage['comparison_complete_for_retained_records'] else 'incomplete; novelty is unknown')+'. UDP logging cannot prove complete delivery.</p>'
             '<p>Counts and sensor actions are measured facts. Analyst interpretations require human review. No autonomous firewall changes.</p>'
-            '<h2>Evidence and changes</h2><div class="table-wrap"><table><thead><tr>'+''.join('<th>'+v+'</th>' for v in ('Group','Review order','SID','Rule context','Sensor action','Count','Prior count','Change','Endpoint aliases','Original evidence refs'))+'</tr></thead><tbody>'+''.join(rows)+'</tbody></table></div>'
+            '<h2>Evidence and changes</h2><div class="table-wrap"><table><thead><tr>'+''.join('<th>'+v+'</th>' for v in ('Group','Review order','SID','Revision','Rule context','Sensor action','Protocol','Destination port','Count','Prior count','Change','Endpoint aliases','Original evidence refs'))+'</tr></thead><tbody>'+''.join(rows)+'</tbody></table></div>'
             '<h2>Analyst findings</h2><ul>'+(''.join(findings) or '<li>No accepted model findings for this snapshot. The measured evidence remains available above.</li>')+'</ul><h2>Collection limits</h2><details><summary>Snapshot coverage and source hashes</summary><pre>'+esc(json.dumps(coverage, indent=2))+'</pre></details>'
             '<p><small>Allowed does not prove safety. Blocked does not prove the client outcome. Process identity, payload and intent remain unknown. Evidence links recheck the retained original record hash.</small></p><script>'+DISPLAY_SCRIPT+'</script></html>')
 

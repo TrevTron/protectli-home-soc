@@ -42,6 +42,19 @@ class RetentionTests(unittest.TestCase):
         self.assertTrue(restarted.append(b'new-record\n'))
         self.assertEqual(restarted.logical_end,251)
 
+    def test_restart_isolates_torn_bytes_before_next_record_and_rollover(self):
+        writer = self.writer()
+        original = b'good\n' + b'\x00' * 15
+        writer.active.write_bytes(original)
+        recovered = evidence.SegmentWriter(self.path, 60, 20)
+        self.assertEqual(recovered.status()['restart_separator_offset'], len(original))
+        self.assertTrue(recovered.append(b'{"new":1}\n'))
+        with evidence.open_evidence(self.path) as stream:
+            self.assertEqual(stream.read(), original + b'\n{"new":1}\n')
+        reopened = evidence.SegmentWriter(self.path, 60, 20)
+        self.assertIsNone(reopened.status()['restart_separator_offset'])
+        self.assertEqual(reopened.logical_end, recovered.logical_end)
+
     def test_age_expiry_frees_both_stores_and_snapshot_reads_surviving_tail(self):
         writer=self.writer()
         for row in (b'first-closed-record!\n',b'second-closed-rec!!\n',b'current-active-rec!\n'):

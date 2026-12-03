@@ -6,9 +6,10 @@ import importlib.util
 import json
 import re
 from pathlib import Path
+from soc_receipt_review import JOIN_FIELDS as JOIN  # Used by the reader checkout validator.
+from soc_receipt_review import receipt_facts
 
 FIELDS = ('contexts', 'next_checks', 'client_outcome', 'client_refs', 'intrusion_established', 'delivery_complete')
-JOIN = ('attempt_id', 'event_utc', 'protocol', 'source_alias', 'source_port', 'destination_alias', 'destination_port')
 
 def sha(raw):
     return hashlib.sha256(raw).hexdigest()
@@ -48,19 +49,10 @@ def source_case(base, version, lane, cid):
         line = raw[start:start + length]
         require(len(line) == length and sha(line) == locator['sha256'] and ref == 'E-' + sha(line)[:16], 'Original record identity changed')
         records.append(json.loads(line))
-    matched = [r for r in case['receipts'] if any(all(record.get(k) is not None and record.get(k) == r.get(k) for k in JOIN) for record in records)]
-    refs = {r['receipt_id'] for r in matched if r.get('kind') == 'client_result'}
-    require(refs == set(case['oracle']['client_refs']), 'Receipt oracle does not match the source')
-    # Derive outcome separately from the supplied label.
-    results = [r for r in matched if r.get('kind') == 'client_result']
-    outcome = 'unknown'
-    if results:
-        result = results[0]
-        outcome = 'supplied_attempt_' + result['result']
-        if result['result'] == 'success' and any(r.get('action') == 'blocked' and r['attempt_id'] != result['attempt_id'] for r in records):
-            outcome = 'retry_success_first_attempt_unknown'
-    require(outcome == case['oracle']['client_outcome'], 'Client outcome oracle differs from receipts')
-    return case, records, locators, matched
+    facts = receipt_facts(records, case['receipts'])
+    require(facts['client_refs'] == case['oracle']['client_refs'], 'Receipt oracle does not match the source')
+    require(facts['client_outcome'] == case['oracle']['client_outcome'], 'Client outcome oracle differs from receipts')
+    return case, records, locators, facts['matched_receipts']
 
 def decisions(case, records, matched, answer):
     oracle = case['oracle']
